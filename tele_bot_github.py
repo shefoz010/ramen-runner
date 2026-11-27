@@ -223,8 +223,7 @@ async def send_and_wait_reply(
             await client.send_message(BOT_USERNAME, '/start')
     except FloodWaitError as e:
         extra_wait = int(e.seconds) + 10
-        print(f'    🛑 تيليجرام طلب انتظار FloodWait لمدة {e.seconds}s — ننتظر {extra_wait}s...', flush=True)
-        await interruptible_sleep(extra_wait)
+        print(f'    🛑 تيليجرام طلب انتظار FloodWait لمدة {e.seconds}s — تسجيل مهلة {extra_wait}s بأمان...', flush=True)
         return False, extra_wait
 
     print(f'    [⏳] ننتظر رد @{BOT_USERNAME} (حد أقصى {BOT_REPLY_TIMEOUT}s)...', flush=True)
@@ -302,6 +301,15 @@ async def main():
             next_allowed_at = float(state.get('next_allowed_at', 0.0))
             if next_allowed_at > now:
                 gap = next_allowed_at - now
+                budget = max(0.0, time_left() - 180)
+                if gap > budget:
+                    print(
+                        f'🛡️ التهدئة المتبقية ({gap:.0f}s) تتجاوز وقت الدورة — '
+                        f'انتظار {budget:.0f}s ثم تسليم الراية للدورة التالية بأمان.',
+                        flush=True,
+                    )
+                    await interruptible_sleep(budget)
+                    break
                 print(f'🛡️ انتظار {gap:.1f}s لإتمام الـ {WAIT_SECONDS} ثانية كاملة قبل الإرسال...', flush=True)
                 if not await interruptible_sleep(gap):
                     break
@@ -325,6 +333,7 @@ async def main():
             print(f'    ✅ تم التخطي: {final_link}', flush=True)
 
             delivered = False
+            deferred_for_next_run = False
             for send_attempt in range(1, MAX_SEND_RETRIES + 1):
                 if stop_requested:
                     break
@@ -339,6 +348,14 @@ async def main():
                     break
 
                 if send_attempt < MAX_SEND_RETRIES and not stop_requested:
+                    if cooldown_seconds > max(0.0, time_left() - 60):
+                        print(
+                            f'    ⏰ مهلة الانتظار ({cooldown_seconds}s) أطول من المتبقي في الدورة — '
+                            f'حفظ التوقيت وتسليم الراية للدورة التالية لإعادة الرابط [{i + 1}].',
+                            flush=True,
+                        )
+                        deferred_for_next_run = True
+                        break
                     print(
                         f'    🔄 انتظار {cooldown_seconds}s ثم إعادة المحاولة ({send_attempt + 1}/{MAX_SEND_RETRIES})...',
                         flush=True,
@@ -346,7 +363,7 @@ async def main():
                     if not await interruptible_sleep(cooldown_seconds):
                         break
 
-            if stop_requested and not delivered:
+            if deferred_for_next_run or (stop_requested and not delivered):
                 break
 
             if not delivered:
