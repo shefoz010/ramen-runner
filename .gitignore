@@ -1,0 +1,13 @@
+*.session
+*.session-journal
+*.tmp
+__pycache__/
+*.pyc
+.env
+session_base64.txt
+session_string.txt
+fresh_string_session_SECRET.txt
+push_clean_github.py
+push_clean_github.bat
+telegram_api_config.json
+*_qr*.png

@@ -1,0 +1,133 @@
+name: 🤖 Telegram Fresh Bot (Strict 125s Singleton)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # منبه احتياطي كل 5 ساعات فقط في حال تأخر التسلسل التلقائي من GitHub
+    - cron: '17 */5 * * *'
+
+# قفل صارم: يمنع تشغيل نسختين معاً نهائياً، ولا يقطع النسخة الشغالة أبداً
+concurrency:
+  group: telegram-fresh-bot-singleton
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    steps:
+      - name: 📥 تحميل المستودع
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: 🔄 مزامنة أحدث ملف تقدم من الفرع الرئيسي
+        run: |
+          git fetch origin main
+          git checkout -B main origin/main
+
+      - name: 🐍 إعداد بيئة Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 🔍 فحص هل اكتملت جميع الروابط
+        id: check_done
+        run: |
+          python - <<'PY'
+          import json, os
+          done = False
+          if os.path.exists('progress_fresh.json'):
+              d = json.load(open('progress_fresh.json', encoding='utf-8'))
+              links = d.get('links', [])
+              proc = int(d.get('processed_count', 0))
+              print(f"Current progress: {proc}/{len(links)}")
+              if links and proc >= len(links):
+                  done = True
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f"done={'true' if done else 'false'}\n")
+          PY
+
+      - name: 📦 تثبيت المكتبات
+        if: steps.check_done.outputs.done != 'true'
+        run: pip install --quiet telethon requests
+
+      - name: 🚀 تشغيل البوت (دورة هادئة 5 ساعات بتوقيت 125 ثانية صارم)
+        if: steps.check_done.outputs.done != 'true'
+        env:
+          TELEGRAM_STRING_SESSION: ${{ secrets.TELEGRAM_STRING_SESSION }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          SESSION_BASE64: ${{ secrets.SESSION_BASE64 }}
+          PROGRESS_FILE: progress_fresh.json
+          WAIT_SECONDS: '125'
+          MAX_RUNTIME_SECONDS: '18000'
+        run: python tele_bot_github.py
+
+      - name: 💾 حفظ ورفع التقدم بأمان بدون تعارض (حتى عند الإيقاف)
+        if: always() && steps.check_done.outputs.done != 'true'
+        run: |
+          if [ ! -f progress_fresh.json ]; then
+            exit 0
+          fi
+          cp progress_fresh.json /tmp/progress_fresh_saved.json
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          for attempt in 1 2 3 4; do
+            git fetch origin main
+            git reset --hard origin/main
+
+            python - <<'PY'
+          import json, shutil, os
+          saved = json.load(open('/tmp/progress_fresh_saved.json', encoding='utf-8'))
+          if os.path.exists('progress_fresh.json'):
+              remote = json.load(open('progress_fresh.json', encoding='utf-8'))
+              if int(saved.get('processed_count', 0)) >= int(remote.get('processed_count', 0)):
+                  shutil.copy('/tmp/progress_fresh_saved.json', 'progress_fresh.json')
+              else:
+                  print("Remote progress is newer; keeping remote state.")
+          else:
+              shutil.copy('/tmp/progress_fresh_saved.json', 'progress_fresh.json')
+          PY
+
+            if git diff --quiet progress_fresh.json; then
+              echo "ℹ️ لا يوجد تغيير جديد في التقدم للحفظ."
+              break
+            fi
+
+            STATUS_TXT=$(python -c "import json; d=json.load(open('progress_fresh.json', encoding='utf-8')); print(f\"{d.get('processed_count',0)}/{len(d.get('links',[]))}\")")
+            git add progress_fresh.json
+            git commit -m "chore(progress): ${STATUS_TXT} completed [skip ci]"
+            if git push origin HEAD:main; then
+              echo "✅ تم حفظ ورفع التقدم (${STATUS_TXT}) بنجاح!"
+              break
+            fi
+            echo "⚠️ إعادة محاولة الرفع (${attempt}/4)..."
+            sleep 4
+          done
+
+      - name: 🔁 جدولة الدورة التالية تلقائياً (فقط إن لم تكن هناك دورة منتظرة)
+        if: success() && steps.check_done.outputs.done != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          REMAINING=$(python -c "import json; d=json.load(open('progress_fresh.json', encoding='utf-8')); print(max(0, len(d.get('links',[])) - int(d.get('processed_count',0))))")
+          if [ "$REMAINING" -le 0 ]; then
+            echo "🎉 اكتملت جميع الروابط بالكامل! لن يتم تشغيل دورة جديدة."
+            exit 0
+          fi
+
+          QUEUED=$(gh run list --workflow=run_bot.yml --status=queued --json databaseId --jq 'length' || echo "0")
+          if [ "$QUEUED" -eq 0 ]; then
+            gh workflow run run_bot.yml --ref main || echo "سيتم التشغيل عبر المنبه الاحتياطي."
+            echo "✅ تم تسليم الراية للدورة التالية بنجاح (المتبقي: ${REMAINING} رابط)."
+          else
+            echo "ℹ️ توجد دورة منتظرة بالفعل في الطابور — لن نكرر الجدولة."
+          fi
