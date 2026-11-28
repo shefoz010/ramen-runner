@@ -47,8 +47,11 @@ jobs:
               d = json.load(open('progress_fresh.json', encoding='utf-8'))
               links = d.get('links', [])
               proc = int(d.get('processed_count', 0))
-              print(f"Current progress: {proc}/{len(links)}")
-              if links and proc >= len(links):
+              rev = 0
+              if os.path.exists('progress_reverse.json'):
+                  rev = int(json.load(open('progress_reverse.json', encoding='utf-8')).get('processed_count', 0))
+              print(f"Current progress: forward={proc}, reverse={rev}, total={len(links)}")
+              if links and (proc + rev) >= len(links):
                   done = True
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
               out.write(f"done={'true' if done else 'false'}\n")
@@ -66,6 +69,8 @@ jobs:
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           SESSION_BASE64: ${{ secrets.SESSION_BASE64 }}
           PROGRESS_FILE: progress_fresh.json
+          PARTNER_PROGRESS_FILE: progress_reverse.json
+          DIRECTION: forward
           WAIT_SECONDS: '125'
           MAX_RUNTIME_SECONDS: '18000'
         run: python tele_bot_github.py
@@ -118,7 +123,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          REMAINING=$(python -c "import json; d=json.load(open('progress_fresh.json', encoding='utf-8')); print(max(0, len(d.get('links',[])) - int(d.get('processed_count',0))))")
+          REMAINING=$(python -c "import json, os; d=json.load(open('progress_fresh.json', encoding='utf-8')); rev=int(json.load(open('progress_reverse.json', encoding='utf-8')).get('processed_count',0)) if os.path.exists('progress_reverse.json') else 0; print(max(0, len(d.get('links',[])) - int(d.get('processed_count',0)) - rev))")
           if [ "$REMAINING" -le 0 ]; then
             echo "🎉 اكتملت جميع الروابط بالكامل! لن يتم تشغيل دورة جديدة."
             exit 0

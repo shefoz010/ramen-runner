@@ -31,6 +31,8 @@ MAX_SEND_RETRIES = 2
 BOT_USERNAME = os.environ.get('BOT_USERNAME', 'ramenss_bot')
 CHANNEL_NAME = os.environ.get('CHANNEL_NAME', 'Daily School Assignment')
 PROGRESS_FILE = os.environ.get('PROGRESS_FILE', 'progress_fresh.json')
+PARTNER_PROGRESS_FILE = os.environ.get('PARTNER_PROGRESS_FILE', '').strip()
+DIRECTION = os.environ.get('DIRECTION', 'forward').strip().lower()
 SESSION_NAME = os.environ.get('TELEGRAM_SESSION', 'fresh_account')
 CONFIG_FILE = 'telegram_api_config.json'
 
@@ -257,6 +259,29 @@ async def send_and_wait_reply(
     return False, WAIT_SECONDS
 
 
+def get_partner_done() -> int:
+    if not PARTNER_PROGRESS_FILE or not os.path.exists(PARTNER_PROGRESS_FILE):
+        return 0
+    try:
+        with open(PARTNER_PROGRESS_FILE, 'r', encoding='utf-8') as f:
+            return int(json.load(f).get('processed_count', 0))
+    except Exception:
+        return 0
+
+
+def resolve_target_index(done_count: int, total: int) -> int:
+    return (total - 1 - done_count) if DIRECTION == 'reverse' else done_count
+
+
+def met_in_middle(target_idx: int, total: int) -> tuple[bool, int]:
+    partner_done = get_partner_done()
+    if partner_done <= 0:
+        return False, 0
+    if DIRECTION == 'reverse':
+        return target_idx < partner_done, partner_done
+    return target_idx >= (total - partner_done), partner_done
+
+
 async def main():
     api_id, api_hash = load_api_credentials()
     session = build_session()
@@ -269,29 +294,45 @@ async def main():
             sys.exit(1)
 
         me = await client.get_me()
+        dir_label = 'عكسي (من الأخير للأول ⬅️)' if DIRECTION == 'reverse' else 'تصاعدي (من الأول للأخير ➡️)'
         print('=' * 65, flush=True)
         print(f'✅ متصل بحساب: {me.first_name} (@{me.username or "no_username"}) | ID: {me.id}', flush=True)
-        print(f'⏱️ وقت الانتظار الصارم بين كل ملف: {WAIT_SECONDS} ثانية', flush=True)
+        print(f'🧭 الاتجاه: {dir_label} | الانتظار الصارم: {WAIT_SECONDS} ثانية', flush=True)
         print('=' * 65, flush=True)
 
         state = await load_or_scrape_links(client)
         all_links = state['links']
-        processed = int(state.get('processed_count', 0))
+        done_count = int(state.get('processed_count', 0))
         total = len(all_links)
 
-        if processed >= total:
-            print(f'🎉 جميع الروابط مكتملة بالفعل ({processed}/{total})!', flush=True)
+        target_idx = resolve_target_index(done_count, total)
+        met, partner_done = met_in_middle(target_idx, total)
+        if done_count >= total or target_idx < 0 or met:
+            print(
+                f'🎉 جميع الروابط مكتملة بالفعل! (تقدمنا: {done_count} | تقدم الحساب الآخر: {partner_done} | الإجمالي: {total})',
+                flush=True,
+            )
             return
 
-        print(f'🚀 استئناف العمل من الرابط [{processed + 1}/{total}]', flush=True)
+        print(f'🚀 استئناف العمل من الرابط [{target_idx + 1}/{total}] (المنجز بهذا الحساب: {done_count})', flush=True)
 
-        i = processed
-        while i < total and not stop_requested:
+        while done_count < total and not stop_requested:
+            target_idx = resolve_target_index(done_count, total)
+            if target_idx < 0 or target_idx >= total:
+                break
+            met, partner_done = met_in_middle(target_idx, total)
+            if met:
+                print(
+                    f'\n🤝 التقى الحسابان في المنتصف! (هذا الحساب: {done_count} | الحساب الآخر: {partner_done} | الإجمالي: {total}) — إيقاف آمن.',
+                    flush=True,
+                )
+                break
+
             # 1) ضمان وجود وقت كافٍ في الدورة الحالية قبل البدء برابط جديد
             if time_left() < (WAIT_SECONDS + BOT_REPLY_TIMEOUT + 45):
                 print(
                     f'\n⏰ اقتربت نهاية دورة الـ 5 ساعات (متبقي {int(time_left())}s) — '
-                    f'حفظ التقدم عند [{i}/{total}] لتكمل الدورة التالية بسلاسة.',
+                    f'حفظ التقدم عند {done_count} رابط لتكمل الدورة التالية بسلاسة.',
                     flush=True,
                 )
                 break
@@ -317,16 +358,16 @@ async def main():
             if stop_requested:
                 break
 
-            tiny_url = all_links[i]
-            print(f'\n[{i + 1}/{total}] 🔗 جاري تخطي: {tiny_url}', flush=True)
+            tiny_url = all_links[target_idx]
+            print(f'\n[{target_idx + 1}/{total}] (تقدم الحساب: {done_count + 1}) 🔗 جاري تخطي: {tiny_url}', flush=True)
             final_link, error = bypass_tinyurl(tiny_url)
 
             if not final_link:
                 print(f'    ❌ تعذر تخطي الرابط بعد 3 محاولات ({error}) — تسجيله وتخطيه بأمان.', flush=True)
                 failed = state.setdefault('failed_links', [])
-                failed.append({'index': i + 1, 'url': tiny_url, 'reason': f'bypass_failed: {error}'})
-                i += 1
-                state['processed_count'] = i
+                failed.append({'index': target_idx + 1, 'url': tiny_url, 'reason': f'bypass_failed: {error}'})
+                done_count += 1
+                state['processed_count'] = done_count
                 atomic_save_state(state, PROGRESS_FILE)
                 continue
 
@@ -351,7 +392,7 @@ async def main():
                     if cooldown_seconds > max(0.0, time_left() - 60):
                         print(
                             f'    ⏰ مهلة الانتظار ({cooldown_seconds}s) أطول من المتبقي في الدورة — '
-                            f'حفظ التوقيت وتسليم الراية للدورة التالية لإعادة الرابط [{i + 1}].',
+                            f'حفظ التوقيت وتسليم الراية للدورة التالية لإعادة الرابط [{target_idx + 1}].',
                             flush=True,
                         )
                         deferred_for_next_run = True
@@ -368,24 +409,24 @@ async def main():
 
             if not delivered:
                 print(
-                    f'    ⚠️ لم يستجب البوت للرابط [{i + 1}] بعد {MAX_SEND_RETRIES} محاولات — تسجيله للمراجعة والمتابعة.',
+                    f'    ⚠️ لم يستجب البوت للرابط [{target_idx + 1}] بعد {MAX_SEND_RETRIES} محاولات — تسجيله للمراجعة والمتابعة.',
                     flush=True,
                 )
                 failed = state.setdefault('failed_links', [])
-                failed.append({'index': i + 1, 'url': tiny_url, 'final_link': final_link, 'reason': 'bot_no_reply'})
+                failed.append({'index': target_idx + 1, 'url': tiny_url, 'final_link': final_link, 'reason': 'bot_no_reply'})
 
-            i += 1
-            state['processed_count'] = i
+            done_count += 1
+            state['processed_count'] = done_count
             atomic_save_state(state, PROGRESS_FILE)
 
             # الانتظار الكامل داخل نفس الدورة لو لسه فيه وقت وروابط متبقية
-            if i < total and not stop_requested and time_left() >= (WAIT_SECONDS + 30):
+            if done_count < total and not stop_requested and time_left() >= (WAIT_SECONDS + 30):
                 remaining_wait = max(0.0, float(state['next_allowed_at']) - time.time())
                 print(f'    ⏱️ تهدئة أمان {int(round(remaining_wait))} ثانية قبل الرابط التالي...', flush=True)
                 if not await interruptible_sleep(remaining_wait):
                     break
 
-        print(f'\n💾 تم حفظ التقدم بأمان عند [{state["processed_count"]}/{total}].', flush=True)
+        print(f'\n💾 تم حفظ التقدم بأمان (منجز بهذا الحساب: {state["processed_count"]} رابط).', flush=True)
 
     except AuthKeyDuplicatedError:
         print(
